@@ -16,6 +16,9 @@ from services import ui
 
 SECTION = "대선"
 NEWS_NAME = "대선 뉴스"
+# 12/29 규완님 (농사 상점에 이어) '대선관련도 없애' — 이 서버는 대선 뉴스 스레드를 만들지 · 올리지 않고,
+# 정한 채팅방에 봇이 만든 대선 뉴스 스레드는 지운다. 서버 → 채팅방
+NEWS_OFF = {1408836309971243251: 1437279939270410281}
 _WDAY = "월화수목금토일"
 
 
@@ -257,6 +260,7 @@ class Lobby(commands.Cog):
         self.db = L.LobbyDB()
         self._restarted = False
         self.threads: dict[int, int] = {}   # 서버 → 대선 뉴스 스레드
+        self._news_cleared: set[int] = set()   # NEWS_OFF 스레드를 이번 실행에서 지운 서버
 
     async def cog_load(self):
         self._apply(await self.db.president())
@@ -284,6 +288,13 @@ class Lobby(commands.Cog):
             print(f"[대선] 루프 오류: {type(ex).__name__}: {ex}")
 
     async def _tick(self):
+        for guild in list(self.bot.guilds):
+            if guild.id in NEWS_OFF and guild.id not in self._news_cleared:
+                try:
+                    await self.clear_news(guild)
+                    self._news_cleared.add(guild.id)
+                except Exception as ex:
+                    print(f"[대선] {guild.id} 뉴스 스레드 지우기 오류: {type(ex).__name__}: {ex}")
         g = self.bot.get_guild(release.TEST_GUILD)
         if g is not None:
             L.TESTERS.clear()
@@ -351,7 +362,7 @@ class Lobby(commands.Cog):
 
     async def post_all(self, e: discord.Embed):
         for guild in list(self.bot.guilds):
-            if not release.preview_lobby(guild.id):
+            if not release.preview_lobby(guild.id) or guild.id in NEWS_OFF:
                 continue
             try:
                 th = await self.news_thread(guild)
@@ -372,8 +383,54 @@ class Lobby(commands.Cog):
             out.append(await asyncio.to_thread(notes._pick_channel, guild))
         return [c for n, c in enumerate(out) if isinstance(c, discord.TextChannel) and c not in out[:n]]
 
+    async def clear_news(self, guild):
+        """NEWS_OFF 서버: 정한 채팅방에 봇이 만든 대선 뉴스 스레드(보관된 것 포함)를 지우고 기록도 지운다."""
+        cid = NEWS_OFF[guild.id]
+        found = {}
+        tid = self.threads.get(guild.id)
+        if tid:
+            th = guild.get_thread(tid)
+            if th is None:
+                try:
+                    th = await guild.fetch_channel(tid)
+                except discord.NotFound:
+                    th = None
+            if isinstance(th, discord.Thread):
+                found[th.id] = th
+        parent = guild.get_channel(cid)
+        if isinstance(parent, discord.TextChannel):
+            for th in parent.threads:
+                if th.name == NEWS_NAME and th.owner_id == guild.me.id:
+                    found[th.id] = th
+            try:
+                async for th in parent.archived_threads(limit=None):
+                    if th.name == NEWS_NAME and th.owner_id == guild.me.id:
+                        found[th.id] = th
+            except discord.HTTPException:
+                pass
+        for th in found.values():
+            if th.parent_id != cid:   # 말한 채팅방에 있는 것만 지운다
+                continue
+            try:
+                await th.delete(reason=f"{NEWS_NAME} 끔")
+                print(f"[대선] {guild.id} 뉴스 스레드 {th.id} 지움 (#{getattr(th.parent, 'name', th.parent_id)})")
+            except discord.NotFound:
+                pass
+            if isinstance(th.parent, discord.TextChannel) and th.parent.is_news():   # 공지 채널은 스레드를 연 글도 지운다
+                try:
+                    first = await th.parent.fetch_message(th.id)
+                    if first.author.id == guild.me.id:
+                        await first.delete()
+                except discord.HTTPException:
+                    pass
+        if guild.id in self.threads:
+            await self.db._tx(lambda con: con.execute("DELETE FROM lobby_threads WHERE guild_id=?", (guild.id,)))
+            self.threads.pop(guild.id, None)
+
     async def news_thread(self, guild) -> Optional[discord.Thread]:
         """이 서버의 대선 뉴스 스레드 (없으면 만들고, 보관됐으면 다시 연다)."""
+        if guild.id in NEWS_OFF:
+            return None
         tid = self.threads.get(guild.id)
         if tid:
             th = guild.get_thread(tid)
