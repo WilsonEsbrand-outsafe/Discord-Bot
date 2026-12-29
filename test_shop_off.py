@@ -53,3 +53,30 @@ def test_shop_off_deletes_and_never_recreates():
         await C.Farm.shop_loop.coro(cog)              # 다음 바퀴엔 아무것도 안 한다
         assert rec.delete.await_count == 1
     asyncio.run(flow())
+
+
+def test_lobby_news_off():
+    """12/29 '대선관련도 없애': 같은 서버는 대선 뉴스 스레드를 지우고 다시 만들지 · 올리지 않는다."""
+    import cogs.lobby as LC
+
+    async def flow():
+        bot = MagicMock()
+        cog = LC.Lobby(bot)
+        chat = MagicMock(spec=discord.TextChannel, id=CH)
+        chat.is_news = MagicMock(return_value=False)
+        rec = _thread(6001, chat, name="대선 뉴스")
+        mine = _thread(6002, chat, name="잡담", owner=1)
+        chat.threads = [rec, mine]
+
+        async def archived(limit=None):
+            if False:
+                yield None
+        chat.archived_threads = archived
+        guild = MagicMock(id=G, me=MagicMock(id=ME))
+        guild.get_thread = MagicMock(return_value=rec)
+        guild.get_channel = MagicMock(return_value=chat)
+        cog.threads[G] = rec.id
+        await cog.clear_news(guild)
+        assert rec.delete.await_count == 1 and mine.delete.await_count == 0 and G not in cog.threads
+        assert await cog.news_thread(guild) is None
+    asyncio.run(flow())
