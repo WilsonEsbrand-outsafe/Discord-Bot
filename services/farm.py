@@ -1076,6 +1076,9 @@ class FarmDB(EconomyDB):
         return await self._tx(lambda con: {int(g): (int(t), int(m) if m else None, int(v)) for g, t, m, v in con.execute(
             "SELECT guild_id, thread_id, msg_id, ver FROM farm_shops")})
 
+    async def drop_shop_thread(self, guild_id: int):
+        await self._tx(lambda con: con.execute("DELETE FROM farm_shops WHERE guild_id=?", (guild_id,)))
+
     async def set_shop_thread(self, guild_id: int, thread_id: int, msg_id: Optional[int] = None, ver: int = 0):
         await self._tx(lambda con: con.execute(
             "INSERT OR REPLACE INTO farm_shops(guild_id, thread_id, msg_id, ver) VALUES(?,?,?,?)",
