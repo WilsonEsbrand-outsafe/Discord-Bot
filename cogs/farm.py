@@ -33,6 +33,9 @@ SHOP_MSGS: dict[int, tuple[Optional[int], int]] = {}   # 서버 → (상점 글,
 # 11/21 규완님 '봇 테스트 서버는 축구-봇 채팅 채널에 농사 상점 스레드를 열어줘 지금은 #패치노트에 열려있어'
 # 서버 → 상점 스레드를 열 채널 이름 (패치노트 채널 대신). 다른 채널에 열려 있던 상점은 이 채널로 옮기고 옛 스레드는 지운다.
 SHOP_HOME = {release.TEST_GUILD: "축구-봇"}
+# 12/29 규완님 '1408836309971243251 서버에서 농사 상점 스레드를 자동으로 여는 걸 끄고
+# 1437279939270410281 채팅방에 생성된 농사 상점 스레드를 없애줘' — 서버 → 상점 스레드를 지울 채널
+SHOP_OFF = {1408836309971243251: 1437279939270410281}
 
 
 def _name(key: str) -> str:
@@ -1917,6 +1920,7 @@ class Farm(commands.Cog):
         self.shop = ShopPanel(self)
         bot.add_view(self.shop)    # 농사 상점 버튼도
         self._shop_lock = asyncio.Lock()
+        self._shop_cleared: set[int] = set()   # SHOP_OFF 상점 스레드를 이번 실행에서 지운 서버
         self._home_warned: set[int] = set()   # SHOP_HOME 채널을 못 찾았다고 한 번만 알린 서버
         self._sticky: dict[int, asyncio.Task] = {}   # 농장 스레드 → 밭을 다시 올릴 예약
         self._sticky_lock = asyncio.Lock()
@@ -2098,6 +2102,15 @@ class Farm(commands.Cog):
     async def shop_loop(self):
         """/농사 가 열린 서버(공개 전엔 테스트 서버, 공개되면 모든 서버)에 농사 상점 스레드가 없으면 만든다."""
         for guild in list(self.bot.guilds):
+            if guild.id in SHOP_OFF:
+                if guild.id in self._shop_cleared:
+                    continue
+                try:
+                    await self.clear_shop(guild)
+                    self._shop_cleared.add(guild.id)
+                except Exception as ex:
+                    print(f"[농사 상점] {guild.id} 지우기 오류: {type(ex).__name__}: {ex}")
+                continue
             if not release.preview_381(guild.id):
                 continue
             try:
@@ -2127,8 +2140,58 @@ class Farm(commands.Cog):
         out.append(near)
         return [c for n, c in enumerate(out) if isinstance(c, discord.TextChannel) and c not in out[:n]]
 
+    async def clear_shop(self, guild):
+        """SHOP_OFF 서버: 정한 채널에 있는 농사 상점 스레드(보관된 것 포함)와 기록된 상점을 지운다. 다시 만들지 않는다."""
+        async with self._shop_lock:
+            cid = SHOP_OFF[guild.id]
+            found = {}
+            tid = SHOPS.get(guild.id)
+            if tid:
+                th = guild.get_thread(tid)
+                if th is None:
+                    try:
+                        th = await guild.fetch_channel(tid)
+                    except discord.NotFound:
+                        th = None
+                    except discord.HTTPException:
+                        return
+                if isinstance(th, discord.Thread):
+                    found[th.id] = th
+            parent = guild.get_channel(cid)
+            if isinstance(parent, discord.TextChannel):
+                for th in parent.threads:
+                    if th.name == SHOP_NAME and th.owner_id == guild.me.id:
+                        found[th.id] = th
+                try:
+                    async for th in parent.archived_threads(limit=None):
+                        if th.name == SHOP_NAME and th.owner_id == guild.me.id:
+                            found[th.id] = th
+                except discord.HTTPException:
+                    pass
+            for th in found.values():
+                if th.parent_id != cid:   # 말한 채팅방에 있는 것만 지운다
+                    continue
+                try:
+                    await th.delete(reason=f"{SHOP_NAME} 끔")
+                    print(f"[농사 상점] {guild.id} 상점 스레드 {th.id} 지움 (#{getattr(th.parent, 'name', th.parent_id)})")
+                except discord.NotFound:
+                    pass
+                if isinstance(th.parent, discord.TextChannel) and th.parent.is_news():   # 공지 채널은 스레드를 연 글도 지운다
+                    try:
+                        first = await th.parent.fetch_message(th.id)
+                        if first.author.id == guild.me.id:
+                            await first.delete()
+                    except discord.HTTPException:
+                        pass
+            if guild.id in SHOPS:
+                await self.db.drop_shop_thread(guild.id)
+                SHOPS.pop(guild.id, None)
+                SHOP_MSGS.pop(guild.id, None)
+
     async def ensure_shop(self, guild, near=None):
         """이 서버의 농사 상점 스레드 (없으면 만든다 · 보관됐으면 다시 연다). 만들 수 없으면 None."""
+        if guild.id in SHOP_OFF:
+            return None
         async with self._shop_lock:
             tid = SHOPS.get(guild.id)
             if tid:
@@ -2449,7 +2512,7 @@ class Farm(commands.Cog):
             await self._open(interaction, user, fid)
         finally:
             guild, ch = interaction.guild, interaction.channel
-            if guild.id not in SHOPS:   # 패치노트 채널에 상점을 못 만든 서버 — 농장을 여는 이 채널에라도 만든다
+            if guild.id not in SHOPS and guild.id not in SHOP_OFF:   # 패치노트 채널에 상점을 못 만든 서버 — 농장을 여는 이 채널에라도 만든다
                 try:
                     await self.ensure_shop(guild, ch.parent if isinstance(ch, discord.Thread) else ch)
                 except Exception as ex:
