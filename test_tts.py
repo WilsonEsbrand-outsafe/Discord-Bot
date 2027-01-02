@@ -1,5 +1,6 @@
-# test_tts.py — /tts: 글 다듬기 · 구글 호출 · 월 한도 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
+# test_tts.py — /tts: 글 다듬기 · 목소리 프로세스 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
 import asyncio
+import sys
 
 import pytest
 
@@ -16,40 +17,60 @@ def test_clean():
     assert T.clean("https://x.y") == "링크" and T.clean("<#5>") == ""
 
 
-@pytest.fixture
-def google(monkeypatch, tmp_path):
-    sent = []
+FAKE = """import json, sys
+print(json.dumps({"ok": %s, "error": "no memory"}), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["text"] == "죽어":
+        sys.exit(1)
+    if r["text"] == "!!":
+        print(json.dumps({"ok": False, "error": "x"}), flush=True)
+        continue
+    open(r["path"], "a").write(r["voice"] + r["text"])
+    print(json.dumps({"ok": True}), flush=True)
+"""
 
-    async def ok(text, key):
-        sent.append((text, key))
-        return b"ogg"
-    monkeypatch.setattr(T, "USAGE_DB", tmp_path / "u.sqlite3")
-    monkeypatch.setattr(T, "_request", ok)
-    monkeypatch.setenv("GOOGLE_TTS_API_KEY", "k")
-    return sent
+
+def _fake(monkeypatch, tmp_path, ok="True"):
+    f = tmp_path / "fake.py"
+    f.write_text(FAKE % ok)
+    monkeypatch.setattr(T, "ENGINE", None)
+    monkeypatch.setattr(T.Engine, "_command", lambda self: [sys.executable, str(f)])
 
 
-def test_synthesize(google, tmp_path, monkeypatch):
-    out = tmp_path / "a.ogg"
-    asyncio.run(T.synthesize("안녕", str(out)))
-    assert out.read_bytes() == b"ogg" and google == [("안녕", "k")]
-    monkeypatch.delenv("GOOGLE_TTS_API_KEY")
+def test_synthesize(monkeypatch, tmp_path):
+    """한 프로세스를 계속 쓰고, 문장 하나가 실패해도 이어 쓰고, 프로세스가 죽으면 다시 켠다."""
+    _fake(monkeypatch, tmp_path)
+
+    async def go():
+        out = tmp_path / "a.wav"
+        await T.synthesize("안녕", "남자 2", str(out))
+        pid = T.ENGINE.proc.pid
+        with pytest.raises(RuntimeError):
+            await T.synthesize("!!", "여자 1", str(out))
+        await T.synthesize("또", "없는 목소리", str(out))
+        assert T.ENGINE.proc.pid == pid and out.read_text() == "M2안녕F1또"
+        with pytest.raises(RuntimeError):
+            await T.synthesize("죽어", "여자 1", str(out))
+        await T.synthesize("다시", "여자 1", str(out))
+        assert out.read_text().endswith("F1다시")
+        proc = T.ENGINE.proc
+        T.ENGINE._idle()   # 오래 안 쓰면 끈다
+        await proc.wait()
+        assert T.ENGINE.proc is None
+    asyncio.run(go())
+
+
+def test_cannot_start(monkeypatch, tmp_path):
+    out = str(tmp_path / "a.wav")
+    _fake(monkeypatch, tmp_path, "False")
+    with pytest.raises(RuntimeError, match="no memory"):
+        asyncio.run(T.synthesize("안녕", "여자 1", out))
+    monkeypatch.undo()
+    monkeypatch.setattr(T, "ENGINE", None)
+    monkeypatch.setattr(T, "HOME", tmp_path / "none")   # 설치 전
     with pytest.raises(RuntimeError):
-        asyncio.run(T.synthesize("안녕", str(out)))
-
-
-def test_monthly_cap(google, tmp_path, monkeypatch):
-    """무료 한도 전에 멈추고 (구글로 보내지 않는다), 달이 바뀌면 다시 된다."""
-    monkeypatch.setattr(T, "MONTHLY_CAP", 5)
-    monkeypatch.setattr(T, "_month", lambda: "2027-01")
-    out = str(tmp_path / "a.ogg")
-    asyncio.run(T.synthesize("가나다라마", out))
-    with pytest.raises(T.LimitReached):
-        asyncio.run(T.synthesize("바", out))
-    assert len(google) == 1
-    monkeypatch.setattr(T, "_month", lambda: "2027-02")
-    asyncio.run(T.synthesize("바", out))
-    assert len(google) == 2
+        asyncio.run(T.synthesize("안녕", "여자 1", out))
 
 
 def test_test_guild_only():
@@ -67,4 +88,4 @@ def test_gate_free():
 def test_cog_loads():
     import cogs.tts as C
     cmd = C.TTS.tts
-    assert cmd.name == "tts" and [p.name for p in cmd.parameters] == ["문장"]
+    assert cmd.name == "tts" and [p.name for p in cmd.parameters] == ["문장", "목소리"]

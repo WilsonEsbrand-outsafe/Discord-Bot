@@ -1,29 +1,23 @@
 # services/tts.py — /tts 문장 읽어주기: 글 다듬기 · 음성 파일 만들기 (패치노트에 넣지 않는 기능)
-# 목소리는 구글 클라우드 Text-to-Speech 의 WaveNet (한 달 400만 자 무료, 넘으면 카드로 청구된다).
-# 그래서 한 달에 보낸 글자 수를 직접 세고 MONTHLY_CAP 에 닿으면 다음 달까지 멈춘다. 키는 환경변수 GOOGLE_TTS_API_KEY.
+# 목소리는 봇 서버에서 직접 만드는 수퍼토닉 3 (가입 · 키 · 글자 수 제한 없음). 설치는 tools/tts_setup.sh 가 배포 때 한다.
+# 봇이 멈추지 않게 tools/tts_worker.py 를 별도 프로세스로 켜서 시키고, IDLE 초 동안 안 쓰면 꺼서 메모리를 돌려준다.
 import asyncio
-import base64
-import datetime
+import json
 import os
 import re
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Optional
-from zoneinfo import ZoneInfo
 
-import aiohttp
+MAX_LEN = 200       # 한 번에 읽을 수 있는 글자 수
+START_TIMEOUT = 90  # 모델을 켜는 데 기다리는 시간(초)
+TIMEOUT = 60        # 한 문장을 만드는 데 기다리는 시간(초)
+IDLE = 300
 
-MAX_LEN = 200   # 한 번에 읽을 수 있는 글자 수
-TIMEOUT = 20    # 구글이 이 시간(초) 안에 답하지 않으면 실패
-MONTHLY_CAP = 3_500_000   # 무료 한도(400만 자)보다 넉넉히 아래. WaveNet 이 아닌 목소리로 바꾸면 한도도 달라진다
-VOICE = "ko-KR-Wavenet-A"
-URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
-USAGE_DB = Path(__file__).resolve().parent.parent / "data" / "tts_usage.sqlite3"
+HOME = Path(os.getenv("TTS_HOME") or Path(__file__).resolve().parents[2] / "tts")   # 봇 폴더 바로 옆 (설치 스크립트와 같은 자리)
+WORKER = Path(__file__).resolve().parent.parent / "tools" / "tts_worker.py"
 
-
-class LimitReached(RuntimeError):
-    """이번 달 무료 글자 수를 다 썼다."""
+VOICES = {**{f"여자 {i}": f"F{i}" for i in range(1, 6)}, **{f"남자 {i}": f"M{i}" for i in range(1, 6)}}   # 고르는 이름 → 수퍼토닉 목소리
+DEFAULT_VOICE = "여자 1"
 
 
 def clean(text: str, names: dict[int, str] | None = None) -> str:
@@ -37,43 +31,80 @@ def clean(text: str, names: dict[int, str] | None = None) -> str:
     return re.sub(r"\s+", " ", text).strip()[:MAX_LEN]
 
 
-def _month() -> str:
-    """구글 청구 월은 미국 태평양 시간 기준이다."""
-    return datetime.datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m")
+class Engine:
+    """목소리 프로세스 하나. 모든 서버가 같이 쓰고 한 번에 한 문장씩 만든다."""
+
+    def __init__(self):
+        self.proc: Optional[asyncio.subprocess.Process] = None
+        self.lock = asyncio.Lock()
+        self.timer: Optional[asyncio.TimerHandle] = None
+
+    def _command(self) -> list[str]:
+        if not (HOME / "ready").exists():
+            raise RuntimeError("TTS 가 아직 설치되지 않았어요")
+        return [str(HOME / "venv" / "bin" / "python"), str(WORKER), str(HOME / "model")]
+
+    async def _answer(self, timeout: float) -> None:
+        line = await asyncio.wait_for(self.proc.stdout.readline(), timeout)
+        if not line:
+            raise RuntimeError("목소리 프로세스가 꺼졌어요")
+        r = json.loads(line)
+        if not r["ok"]:
+            raise ValueError(r["error"])
+
+    async def _start(self) -> None:
+        self.proc = await asyncio.create_subprocess_exec(
+            *self._command(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env={**os.environ, "MALLOC_ARENA_MAX": "2"})
+        try:
+            await self._answer(START_TIMEOUT)
+        except ValueError as e:   # 켜지 못함 (메모리 부족 등)
+            raise RuntimeError(str(e)) from e
+
+    async def make(self, text: str, voice: str, path: str) -> None:
+        async with self.lock:
+            if self.timer:
+                self.timer.cancel()
+            try:
+                if self.proc is None or self.proc.returncode is not None:
+                    await self._start()
+                self.proc.stdin.write((json.dumps({"text": text, "voice": voice, "path": path}) + "\n").encode())
+                await self.proc.stdin.drain()
+                await self._answer(TIMEOUT)
+            except ValueError:   # 이 문장만 실패 — 프로세스는 계속 쓴다
+                raise
+            except BaseException:
+                self.stop()
+                raise
+            finally:
+                self.timer = asyncio.get_running_loop().call_later(IDLE, self._idle)
+
+    def _idle(self) -> None:
+        if not self.lock.locked():
+            self.stop()
+
+    def stop(self) -> None:
+        if self.timer:
+            self.timer.cancel()
+        if self.proc and self.proc.returncode is None:
+            self.proc.kill()
+        self.proc = None
 
 
-def reserve(n: int) -> None:
-    """이번 달 쓴 글자 수에 n 을 더한다. 한도를 넘으면 더하지 않고 LimitReached. 보내기 전에 부른다 (실패해도 돌려주지 않는다)."""
-    USAGE_DB.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(USAGE_DB, timeout=10)) as con, con:
-        con.execute("CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, chars INTEGER NOT NULL)")
-        m = _month()
-        con.execute("INSERT OR IGNORE INTO usage VALUES (?, 0)", (m,))
-        cur = con.execute("UPDATE usage SET chars = chars + ? WHERE month = ? AND chars + ? <= ?", (n, m, n, MONTHLY_CAP))
-        if cur.rowcount == 0:
-            raise LimitReached("이번 달 TTS 무료 글자 수를 다 썼어요")
+ENGINE: Optional[Engine] = None
 
 
-async def _request(text: str, key: str) -> bytes:
-    body = {"input": {"text": text}, "voice": {"languageCode": "ko-KR", "name": VOICE},
-            "audioConfig": {"audioEncoding": "OGG_OPUS"}}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as s:
-        async with s.post(URL, json=body, headers={"X-Goog-Api-Key": key}) as r:
-            if r.status != 200:
-                raise RuntimeError(f"HTTP {r.status}: {(await r.text())[:300]}")
-            return base64.b64decode((await r.json())["audioContent"])
-
-
-async def synthesize(text: str, path: str) -> None:
-    """path 에 음성 파일을 만든다. 한도를 다 썼으면 LimitReached, 그 밖의 실패는 RuntimeError."""
-    key = os.getenv("GOOGLE_TTS_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("GOOGLE_TTS_API_KEY 가 없어요")
+async def synthesize(text: str, voice: str, path: str) -> None:
+    """path 에 wav 를 만든다. 안 되면 RuntimeError."""
+    global ENGINE
+    if ENGINE is None:
+        ENGINE = Engine()
     try:
-        await asyncio.to_thread(reserve, len(text))
-        data = await _request(text, key)
-    except LimitReached:
-        raise
+        await ENGINE.make(text, VOICES.get(voice, VOICES[DEFAULT_VOICE]), path)
     except Exception as e:
         raise RuntimeError(f"TTS 실패: {e!r}") from e
-    Path(path).write_bytes(data)
+
+
+def stop() -> None:
+    if ENGINE:
+        ENGINE.stop()

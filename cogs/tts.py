@@ -25,8 +25,10 @@ class TTS(commands.Cog):
         return self.locks.setdefault(gid, asyncio.Lock())
 
     @app_commands.command(name="tts", description="내가 들어가 있는 음성 채널에서 봇이 문장을 읽어 줘요")
-    @app_commands.describe(문장=f"읽을 문장 (최대 {T.MAX_LEN}자)")
-    async def tts(self, interaction: discord.Interaction, 문장: app_commands.Range[str, 1, T.MAX_LEN]):
+    @app_commands.describe(문장=f"읽을 문장 (최대 {T.MAX_LEN}자)", 목소리=f"안 고르면 {T.DEFAULT_VOICE}")
+    @app_commands.choices(목소리=[app_commands.Choice(name=n, value=n) for n in T.VOICES])
+    async def tts(self, interaction: discord.Interaction, 문장: app_commands.Range[str, 1, T.MAX_LEN],
+                  목소리: str = T.DEFAULT_VOICE):
         guild, user = interaction.guild, interaction.user
         if guild is None or guild.id not in release.TTS_GUILDS:
             return await interaction.response.send_message("이 서버에서는 아직 쓸 수 없어요.", ephemeral=True)
@@ -44,14 +46,11 @@ class TTS(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         async with lock:
-            fd, path = tempfile.mkstemp(suffix=".ogg")
+            fd, path = tempfile.mkstemp(suffix=".wav")
             os.close(fd)
             try:
                 try:
-                    await T.synthesize(text, path)
-                except T.LimitReached:
-                    return await interaction.followup.send("이번 달에 읽을 수 있는 글자 수를 다 썼어요. 다음 달에 다시 쓸 수 있어요.",
-                                                           ephemeral=True)
+                    await T.synthesize(text, 목소리, path)
                 except RuntimeError as e:
                     print("⚠️", e)
                     return await interaction.followup.send("목소리를 만들지 못했어요. 잠시 뒤에 다시 써 주세요.", ephemeral=True)
@@ -116,6 +115,7 @@ class TTS(commands.Cog):
             await vc.disconnect()
 
     async def cog_unload(self):
+        T.stop()
         for t in self.idle.values():
             t.cancel()
         for vc in list(self.bot.voice_clients):
