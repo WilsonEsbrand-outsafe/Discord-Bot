@@ -1,4 +1,4 @@
-# test_tts.py — /tts: 글 다듬기 · 엔진 고르기 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
+# test_tts.py — /tts: 글 다듬기 · 구글 호출 · 월 한도 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
 import asyncio
 
 import pytest
@@ -16,26 +16,40 @@ def test_clean():
     assert T.clean("https://x.y") == "링크" and T.clean("<#5>") == ""
 
 
-def test_no_engine_fails(monkeypatch):
-    monkeypatch.setattr(T, "ENGINE", None)
+@pytest.fixture
+def google(monkeypatch, tmp_path):
+    sent = []
+
+    async def ok(text, key):
+        sent.append((text, key))
+        return b"ogg"
+    monkeypatch.setattr(T, "USAGE_DB", tmp_path / "u.sqlite3")
+    monkeypatch.setattr(T, "_request", ok)
+    monkeypatch.setenv("GOOGLE_TTS_API_KEY", "k")
+    return sent
+
+
+def test_synthesize(google, tmp_path, monkeypatch):
+    out = tmp_path / "a.ogg"
+    asyncio.run(T.synthesize("안녕", str(out)))
+    assert out.read_bytes() == b"ogg" and google == [("안녕", "k")]
+    monkeypatch.delenv("GOOGLE_TTS_API_KEY")
     with pytest.raises(RuntimeError):
-        asyncio.run(T.synthesize("안녕", "/tmp/x.audio"))
+        asyncio.run(T.synthesize("안녕", str(out)))
 
 
-def test_engine_used(monkeypatch):
-    seen = []
-
-    async def ok(text, voice, path):
-        seen.append((text, voice, path))
-    monkeypatch.setattr(T, "ENGINES", {"가짜": ok})
-    monkeypatch.setattr(T, "ENGINE", "가짜")
-    assert asyncio.run(T.synthesize("안녕", "/tmp/x.audio")) == "가짜" and seen == [("안녕", None, "/tmp/x.audio")]
-
-    async def bad(text, voice, path):
-        raise OSError("blocked")
-    monkeypatch.setattr(T, "ENGINES", {"가짜": bad})
-    with pytest.raises(RuntimeError):
-        asyncio.run(T.synthesize("안녕", "/tmp/x.audio"))
+def test_monthly_cap(google, tmp_path, monkeypatch):
+    """무료 한도 전에 멈추고 (구글로 보내지 않는다), 달이 바뀌면 다시 된다."""
+    monkeypatch.setattr(T, "MONTHLY_CAP", 5)
+    monkeypatch.setattr(T, "_month", lambda: "2027-01")
+    out = str(tmp_path / "a.ogg")
+    asyncio.run(T.synthesize("가나다라마", out))
+    with pytest.raises(T.LimitReached):
+        asyncio.run(T.synthesize("바", out))
+    assert len(google) == 1
+    monkeypatch.setattr(T, "_month", lambda: "2027-02")
+    asyncio.run(T.synthesize("바", out))
+    assert len(google) == 2
 
 
 def test_test_guild_only():

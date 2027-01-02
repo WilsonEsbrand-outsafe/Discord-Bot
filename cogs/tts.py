@@ -44,11 +44,14 @@ class TTS(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         async with lock:
-            fd, path = tempfile.mkstemp(suffix=".audio")
+            fd, path = tempfile.mkstemp(suffix=".ogg")
             os.close(fd)
             try:
                 try:
                     await T.synthesize(text, path)
+                except T.LimitReached:
+                    return await interaction.followup.send("이번 달에 읽을 수 있는 글자 수를 다 썼어요. 다음 달에 다시 쓸 수 있어요.",
+                                                           ephemeral=True)
                 except RuntimeError as e:
                     print("⚠️", e)
                     return await interaction.followup.send("목소리를 만들지 못했어요. 잠시 뒤에 다시 써 주세요.", ephemeral=True)
