@@ -57,9 +57,13 @@ jobs:
 
             # 환경변수 동기화 (Secret 에 있는 것만)
             grep -q "^ODDS_API_KEY=" .env && sed -i "s|^ODDS_API_KEY=.*|ODDS_API_KEY=${{ secrets.ODDS_API_KEY }}|" .env || echo "ODDS_API_KEY=${{ secrets.ODDS_API_KEY }}" >> .env
+            grep -q "^TYPECAST_API_KEY=" .env && sed -i "s|^TYPECAST_API_KEY=.*|TYPECAST_API_KEY=${{ secrets.TYPECAST_API_KEY }}|" .env || echo "TYPECAST_API_KEY=${{ secrets.TYPECAST_API_KEY }}" >> .env
             grep -q "^TRANSFER_RUMOR_CHANNEL_ID=" .env && sed -i "s|^TRANSFER_RUMOR_CHANNEL_ID=.*|TRANSFER_RUMOR_CHANNEL_ID=${{ secrets.TRANSFER_RUMOR_CHANNEL_ID }}|" .env || echo "TRANSFER_RUMOR_CHANNEL_ID=${{ secrets.TRANSFER_RUMOR_CHANNEL_ID }}" >> .env
             grep -q "^TRANSFER_HWG_CHANNEL_ID=" .env && sed -i "s|^TRANSFER_HWG_CHANNEL_ID=.*|TRANSFER_HWG_CHANNEL_ID=${{ secrets.TRANSFER_HWG_CHANNEL_ID }}|" .env || echo "TRANSFER_HWG_CHANNEL_ID=${{ secrets.TRANSFER_HWG_CHANNEL_ID }}" >> .env
             grep -q "^TRANSFER_OFFICIAL_CHANNEL_ID=" .env && sed -i "s|^TRANSFER_OFFICIAL_CHANNEL_ID=.*|TRANSFER_OFFICIAL_CHANNEL_ID=${{ secrets.TRANSFER_OFFICIAL_CHANNEL_ID }}|" .env || echo "TRANSFER_OFFICIAL_CHANNEL_ID=${{ secrets.TRANSFER_OFFICIAL_CHANNEL_ID }}" >> .env
+
+            # PR #196 이 깔아 둔 수퍼토닉 (안 쓰게 됨) 지우기
+            [ -f /home/ubuntu/tts/ready ] && rm -rf /home/ubuntu/tts
 
             sudo systemctl restart discord-bot || exit 1
 
@@ -73,6 +77,3 @@ jobs:
               sudo journalctl -u discord-bot -n 40 --no-pager
               exit 1
             fi
-
-            # /tts 목소리 설치와 시험. 봇이 뜬 뒤에 하고, 실패하거나 오래 걸려도 배포는 성공이다.
-            timeout 420 bash tools/tts_setup.sh || echo "::warning::/tts 설치가 끝나지 않음"

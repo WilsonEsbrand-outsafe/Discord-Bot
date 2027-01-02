@@ -1,6 +1,6 @@
-# test_tts.py — /tts: 글 다듬기 · 목소리 프로세스 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
+# test_tts.py — /tts: 글 다듬기 · 타입캐스트 호출 · 테스트 서버에만 보이기 · 가입 전에도 쓸 수 있음
 import asyncio
-import sys
+import json
 
 import pytest
 
@@ -17,60 +17,46 @@ def test_clean():
     assert T.clean("https://x.y") == "링크" and T.clean("<#5>") == ""
 
 
-FAKE = """import json, sys
-print(json.dumps({"ok": %s, "error": "no memory"}), flush=True)
-for line in sys.stdin:
-    r = json.loads(line)
-    if r["text"] == "죽어":
-        sys.exit(1)
-    if r["text"] == "!!":
-        print(json.dumps({"ok": False, "error": "x"}), flush=True)
-        continue
-    open(r["path"], "a").write(r["voice"] + r["text"])
-    print(json.dumps({"ok": True}), flush=True)
-"""
+@pytest.fixture
+def api(monkeypatch):
+    """타입캐스트 대신 정해 둔 답을 준다."""
+    calls, answer = [], {"r": (200, b"mp3")}
+
+    async def call(method, path, **kw):
+        calls.append((path, kw.get("json")))
+        return answer["r"]
+    monkeypatch.setattr(T, "_call", call)
+    monkeypatch.setattr(T, "VOICES", {})
+    return calls, answer
 
 
-def _fake(monkeypatch, tmp_path, ok="True"):
-    f = tmp_path / "fake.py"
-    f.write_text(FAKE % ok)
-    monkeypatch.setattr(T, "ENGINE", None)
-    monkeypatch.setattr(T.Engine, "_command", lambda self: [sys.executable, str(f)])
+def test_voices(api):
+    calls, answer = api
+    answer["r"] = (200, json.dumps([{"voice_id": f"tc_{i}", "voice_name": {"eng": "x", "kor": f"목소리{i:02}"}}
+                                    for i in range(30)]).encode())
+    asyncio.run(T.load_voices())
+    assert len(T.VOICES) == 30 and len(T.search("")) == 25 and T.search("07") == ["목소리07"]
 
 
-def test_synthesize(monkeypatch, tmp_path):
-    """한 프로세스를 계속 쓰고, 문장 하나가 실패해도 이어 쓰고, 프로세스가 죽으면 다시 켠다."""
-    _fake(monkeypatch, tmp_path)
-
-    async def go():
-        out = tmp_path / "a.wav"
-        await T.synthesize("안녕", "남자 2", str(out))
-        pid = T.ENGINE.proc.pid
-        with pytest.raises(RuntimeError):
-            await T.synthesize("!!", "여자 1", str(out))
-        await T.synthesize("또", "없는 목소리", str(out))
-        assert T.ENGINE.proc.pid == pid and out.read_text() == "M2안녕F1또"
-        with pytest.raises(RuntimeError):
-            await T.synthesize("죽어", "여자 1", str(out))
-        await T.synthesize("다시", "여자 1", str(out))
-        assert out.read_text().endswith("F1다시")
-        proc = T.ENGINE.proc
-        T.ENGINE._idle()   # 오래 안 쓰면 끈다
-        await proc.wait()
-        assert T.ENGINE.proc is None
-    asyncio.run(go())
+def test_synthesize(api, tmp_path):
+    calls, answer = api
+    T.VOICES["유라"] = "tc_yura"
+    out = tmp_path / "a.mp3"
+    asyncio.run(T.synthesize("안녕", "유라", str(out)))
+    asyncio.run(T.synthesize("안녕", None, str(out)))
+    assert out.read_bytes() == b"mp3" and [c[1]["voice_id"] for c in calls] == ["tc_yura", T.DEFAULT_VOICE]
+    answer["r"] = (402, b"")
+    with pytest.raises(T.LimitReached):
+        asyncio.run(T.synthesize("안녕", None, str(out)))
+    answer["r"] = (500, b"")
+    with pytest.raises(RuntimeError, match="500"):
+        asyncio.run(T.synthesize("안녕", None, str(out)))
 
 
-def test_cannot_start(monkeypatch, tmp_path):
-    out = str(tmp_path / "a.wav")
-    _fake(monkeypatch, tmp_path, "False")
-    with pytest.raises(RuntimeError, match="no memory"):
-        asyncio.run(T.synthesize("안녕", "여자 1", out))
-    monkeypatch.undo()
-    monkeypatch.setattr(T, "ENGINE", None)
-    monkeypatch.setattr(T, "HOME", tmp_path / "none")   # 설치 전
-    with pytest.raises(RuntimeError):
-        asyncio.run(T.synthesize("안녕", "여자 1", out))
+def test_no_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("TYPECAST_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="TYPECAST_API_KEY"):
+        asyncio.run(T.synthesize("안녕", None, str(tmp_path / "a.mp3")))
 
 
 def test_test_guild_only():
